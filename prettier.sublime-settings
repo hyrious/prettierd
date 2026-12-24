@@ -3,9 +3,12 @@
   // Requires to restart the editor to take effect.
   "port": 9870,
 
+  // Use @hyrious/hfmt for JavaScript and TypeScript.
+  "@hyrious/hfmt": false,
+
   // Whether to perform format on save.
   // You can still format your file from the Command Palette.
-  // - "explicit": Enables only when '.prettierrc' file present.
+  // - "explicit": Only run Prettier on save if you have a .prettierrc file.
   "format_on_save": "explicit",
 
   // [original text] -> [you edited (saved)] -> [formatted (not saved)]

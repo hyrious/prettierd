@@ -46,6 +46,37 @@ Then your editing file will be formatted on save.
 
 <kbd>Ctrl/CMD + Shift + P</kbd>, `Preferences: Prettier`.
 
+### Use @hyrious/hfmt
+
+If you'd like to use [hfmt](https://github.com/hyrious/format) for JavaScript and TypeScript, install it globally first.
+
+```bash
+npm i -g @hyrious/format
+```
+
+Then set `"@hyrious/hfmt": true` in `Preferences: Prettier` and run `Prettier: Restart`.
+You can use the same command after updating hfmt.
+
+Now when you save a `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts` or `.cts` file,
+hfmt will format it.
+`Prettier: Format` will use hfmt too. Prettier still takes care of the other files.
+
+Only want to use hfmt in one project? Leave it off in `Preferences: Prettier`
+and add this to your `.sublime-project` file.
+
+```json
+{
+  "settings": {
+    "@hyrious/hfmt": true
+  }
+}
+```
+
+You can also do the opposite and set it to `false` here to use Prettier in this project.
+
+hfmt picks up the indentation from `.editorconfig` and skips files in
+`.hfmtignore` and `.gitignore` on save. You can still run `Prettier: Format` on them.
+
 ## Plugins
 
 Since this plugin loads prettier from npm global scope, it can only loads plugins installed globally too.

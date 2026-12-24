@@ -3,6 +3,7 @@
 #
 import sublime, sublime_plugin
 import os, pathlib, socket, json, subprocess, threading, fnmatch
+from typing import NamedTuple
 from .lib.diff_match_patch import diff_match_patch
 from .lib.utils import tcp_request, make_request, get_file_extension_from_view, get_parser_from_ext
 
@@ -45,6 +46,7 @@ def clear_status():
     for window in sublime.windows():
         for view in window.views():
             view.erase_status("prettier")
+            view.settings().erase("prettierd_file_info")
 
 
 def quit_away():
@@ -103,7 +105,7 @@ def spawn_subprocess():
 
 
 def regenerate():
-    global respawning
+    global respawning, ready
     if respawning: return
     print("prettierd: server down, respawning...")
     respawning = True
@@ -119,29 +121,55 @@ def refresh_views():
             check_formattable(view)
 
 
+class Formatter(NamedTuple):
+    name: str
+    method: str
+    error_hint: str = ""
+
+
+PRETTIER = Formatter("Prettier", "format", "open console to see error message.")
+HFMT = Formatter("@hyrious/hfmt", "formatHfmt")
+
+
+def formatter_for(view, filename):
+    enabled = view.settings().get("@hyrious/hfmt", load_settings().get("@hyrious/hfmt", False))
+    if enabled and filename.lower().endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")):
+        return HFMT
+    return PRETTIER
+
+
 def check_formattable(view):
-    if view.get_status("prettier"): return
     filename = view.file_name()
     if not filename:
-        if ext := get_file_extension_from_view(view):
-            filename = 'main' + ext
-    if not filename: return
+        ext = get_file_extension_from_view(view)
+        if not ext: return
+        filename = "main" + ext
+    formatter = formatter_for(view, filename)
+    parser = None
     if is_ignored(filename):
-        return view.set_status("prettier", f"Prettier (ignored)")
-    if parser := is_overridden(filename):
-        return view.set_status("prettier", f"Prettier ({parser})")
+        parser = "ignored"
+    elif formatter is PRETTIER:
+        parser = is_overridden(filename) or prettier_parser(view, filename)
+        if not parser: return
+    label = f"{formatter.name} ({parser})" if parser else formatter.name
+    view.set_status("prettier", label)
+    return filename, formatter, parser
+
+
+def prettier_parser(view, filename):
+    cached = view.settings().get("prettierd_file_info")
+    if cached and cached["path"] == filename:
+        return cached["parser"]
     try:
-        data = call('getFileInfo', { "path": filename })
+        response = sublime.decode_value(call("getFileInfo", {"path": filename}))
     except:
         return sublime.set_timeout_async(regenerate)
-    response = sublime.decode_value(data)
-    if "ok" in response:
-        ok = response["ok"]
-        if "inferredParser" in ok:
-            parser = ok["inferredParser"] or "off"
-            view.set_status("prettier", f"Prettier ({parser})")
-        elif "ignored" in ok and ok["ignored"] is True:
-            view.set_status("prettier", f"Prettier (ignored)")
+    if "err" in response:
+        return status_error(response["err"])
+    info = response["ok"]
+    parser = "ignored" if info.get("ignored") else info.get("inferredParser") or "off"
+    view.settings().set("prettierd_file_info", {"path": filename, "parser": parser})
+    return parser
 
 
 def is_ignored(filename):
@@ -175,14 +203,15 @@ def status_error(message):
 
 
 class PrettierFormat(sublime_plugin.TextCommand):
-    def run(self, edit, save_on_format=False, force=False, formatted=None, cursor=None):
+    def run(self, edit, save_on_format=False, force=False, formatted=None, cursor=None, revision=None, name="Prettier"):
         if not ready: return
-        if formatted:
-            self.replace(edit, formatted, cursor=cursor, save_on_format=save_on_format)
+        if formatted is not None:
+            if revision is not None and revision != self.view.change_count(): return
+            self.replace(edit, formatted, name, cursor=cursor, save_on_format=save_on_format)
         else:
             self.format(save_on_format=save_on_format, force=force)
 
-    def replace(self, edit, formatted, cursor=None, save_on_format=False):
+    def replace(self, edit, formatted, name, cursor=None, save_on_format=False):
         original = self.view.substr(sublime.Region(0, self.view.size()))
         patches = diff_match_patch().patch_make(original, formatted)
         for obj in patches:
@@ -201,54 +230,51 @@ class PrettierFormat(sublime_plugin.TextCommand):
             sel.add(sublime.Region(cursor, cursor))
         if save_on_format:
             sublime.set_timeout(lambda: self.view.run_command("save", { 'quiet': True, 'async': True }), 100)
-            sublime.set_timeout_async(lambda: status_verbose('Prettier: formatted.'), 110)
+            sublime.set_timeout_async(lambda: status_verbose(f'{name}: formatted.'), 110)
         else:
-            status_verbose('Prettier: formatted.')
+            status_verbose(f'{name}: formatted.')
 
     def format(self, save_on_format=False, force=False):
         sublime.set_timeout_async(lambda: self._format(save_on_format=save_on_format, force=force))
 
     def _format(self, save_on_format=False, force=False):
         settings = load_settings()
-        status = self.view.get_status('prettier')
-        if not status: return status_error('Prettier: not ready.')
-        parser = status[10:-1]
-        if not force and parser in ('off', 'ignored'): return
-        path = self.view.file_name()
-        if self._too_large(): return self._format_manually(path, save_on_format=save_on_format)
-        ext = None
-        if path:
-            i = path.rfind('.')
-            if i != -1:
-                ext = path[i:]
-        if not path:
-            ext = get_file_extension_from_view(self.view)
-            if not ext: return
-            path = "main" + ext
-        if parser in ('off', 'ignored'):
-            parser = get_parser_from_ext(ext)
-            if not parser: return
-        contents = self.view.substr(sublime.Region(0, self.view.size()))
-        cursor = s[0].b if (s := self.view.sel()) else 0
-        if parser == 'svelte' or not settings.get("cursor", False): cursor = None
-        params = { "path": path, "contents": contents, "parser": parser, "cursor": cursor }
+        info = check_formattable(self.view)
+        if not info: return
+        path, formatter, parser = info
+        if not force and parser in ("off", "ignored"): return
+        params = {"path": path, "force": force}
+        if formatter is PRETTIER:
+            if self._too_large(): return self._format_manually(path, save_on_format=save_on_format)
+            if parser in ("off", "ignored"):
+                parser = get_parser_from_ext(os.path.splitext(path)[1])
+                if not parser: return
+            params["parser"] = parser
+            if parser != "svelte" and settings.get("cursor", False) and self.view.sel():
+                params["cursor"] = self.view.sel()[0].b
+        revision = self.view.change_count()
+        params["contents"] = self.view.substr(sublime.Region(0, self.view.size()))
         try:
-            data = call("format", params)
+            data = call(formatter.method, params)
         except:
             return sublime.set_timeout_async(regenerate)
         response = sublime.decode_value(data)
-        if "ok" in response and "formatted" in response["ok"]:
-            if response["ok"]["formatted"] == contents:
-                status_verbose('Prettier: unchanged.')
+        if response.get("ok", {}).get("ignored"):
+            self.view.set_status("prettier", f"{formatter.name} (ignored)")
+        elif "ok" in response and "formatted" in response["ok"]:
+            if response["ok"]["formatted"] == params["contents"]:
+                status_verbose(f'{formatter.name}: unchanged.')
             else:
                 self.view.run_command("prettier_format", {
                     "formatted": response["ok"]["formatted"],
-                    "cursor": response["ok"]["cursorOffset"],
+                    "cursor": response["ok"].get("cursorOffset"),
+                    "revision": revision,
+                    "name": formatter.name,
                     "save_on_format": save_on_format
                 })
         elif "err" in response:
             print(response["err"])
-            status_error('Prettier: open console to see error message.')
+            status_error(f'{formatter.name}: {formatter.error_hint or response["err"]}')
 
     def _format_manually(self, path: str, save_on_format=False):
         settings = load_settings()
@@ -335,7 +361,9 @@ class PrettierListener(sublime_plugin.EventListener):
         format_on_save = settings.get('format_on_save')
         if not format_on_save: return
         if format_on_save == "explicit":
-            if not self._has_prettierrc(view.file_name()):
+            filename = view.file_name()
+            if not filename: return
+            if formatter_for(view, filename) is PRETTIER and not self._has_prettierrc(filename):
                 return
         save_on_format = settings.get('save_on_format')
         max_size = settings.get('max_size') or 10240
