@@ -21,7 +21,7 @@
 //     ...              // error or timeout!
 //
 // py: spawn js, read one line from stdout (in a thread)
-// js: load prettier, start the server, log {"ok":9870}
+// js: load the formatters, start the server, log {"ok":9870}
 //
 // py: ok I know you are alive, tell me if "a.mjs" is formattable?
 // js: {"ok":"babel"}   // returns the parser, can be null if not formattable.
@@ -46,37 +46,37 @@ import { spawnSync } from 'child_process'
 import { join, dirname } from 'path'
 import { pathToFileURL } from 'url'
 import { createServer } from 'net'
+import { createRequire } from 'module'
 
 const exit = process.exit
 
 process.stdin.on('data', e => {
-  if (e.toString().startsWith('q')) exit(2)
+  if (e.toString().startsWith('q')) exit(2);
 })
 
-function import_prettier() {
-  const win = process.platform === 'win32'
-  // npm root -g is slow, test known locations first
-  let global_path = win
-    ? join(process.env.APPDATA, 'npm', 'node_modules')
-    : process.platform === 'darwin'
-      ? '/opt/homebrew/lib/node_modules'
-      : '/usr/local/lib/node_modules'
+const win = process.platform === 'win32'
+// npm root -g is slow, try the usual places first.
+const defaultRoot = win
+  ? join(process.env.APPDATA, 'npm', 'node_modules')
+  : process.platform === 'darwin'
+    ? '/opt/homebrew/lib/node_modules'
+    : '/usr/local/lib/node_modules'
 
-  if (!existsSync(global_path)) {
-    let npm = win ? 'npm.cmd' : 'npm'
-    global_path = spawnSync(npm, ['root', '-g'], { shell: !!win }).stdout.toString().trimEnd()
+let npmRoot
+
+async function import_global(name) {
+  let root = defaultRoot
+  if (!existsSync(join(root, name))) {
+    const npm = win ? 'npm.cmd' : 'npm'
+    npmRoot ??= spawnSync(npm, ['root', '-g'], { shell: win, encoding: 'utf8' }).stdout?.trim()
+    root = npmRoot
   }
-
-  let prettier_path = join(global_path, 'prettier/index.js')
-  if (!existsSync(prettier_path)) {
-    prettier_path = join(global_path, 'prettier/index.mjs')
-    if (!existsSync(prettier_path)) {
-      console.log('{"err":"not found prettier, is it installed?"}')
-      exit(1)
-    }
+  if (!root || !existsSync(join(root, name))) {
+    throw new Error('Missing ' + name + '. Run npm i -g ' + name)
   }
-
-  return import(pathToFileURL(prettier_path))
+  // loader.cjs doesn't have to exist. We just need a place to resolve packages from.
+  const require = createRequire(join(root, 'loader.cjs'))
+  return import(pathToFileURL(require.resolve(name)))
 }
 
 function find_ignore_path(p) {
@@ -85,10 +85,10 @@ function find_ignore_path(p) {
   let prev = null
   let tmp = ''
   while (prev !== dir) {
-    if (existsSync((tmp = join(dir, '.prettierignore')))) ignorePath.push(tmp)
-    if (existsSync((tmp = join(dir, '.gitignore')))) ignorePath.push(tmp)
-    if (existsSync(join(dir, 'package.json'))) break
-    if (ignorePath.length) break
+    if (existsSync((tmp = join(dir, '.prettierignore')))) ignorePath.push(tmp);
+    if (existsSync((tmp = join(dir, '.gitignore')))) ignorePath.push(tmp);
+    if (existsSync(join(dir, 'package.json'))) break;
+    if (ignorePath.length) break;
     prev = dir
     dir = dirname(dir)
   }
@@ -128,15 +128,20 @@ async function go(promise) {
   }
 }
 
+// hfmt is optional. Keep the error in case someone asks for it later.
+const hfmt = go(import_global('@hyrious/format'))
+const { default: prettier } = await import_global('prettier').catch(err => {
+  console.log(JSON.stringify({ err: String(err) }))
+  exit(1)
+})
+
 const PORT = Symbol('port')
-const MODULE = Symbol('module')
 const HANDLE = Symbol('handle')
 const ON_QUIT = Symbol('onQuit')
 
 class Prettied {
   constructor(on_quit) {
     this[PORT] = get_port()
-    this[MODULE] = import_prettier()
     this[ON_QUIT] = on_quit
   }
   [HANDLE](con) {
@@ -146,7 +151,7 @@ class Prettied {
       let raw = Buffer.concat(chunks).toString()
       const { id, method, params } = JSON.parse(raw)
       if (method === 'quit') {
-        this[ON_QUIT](con)
+        this[ON_QUIT](con, id)
       } else if (method in this) {
         const [ok, err] = await go(this[method](params))
         if (err) {
@@ -160,21 +165,25 @@ class Prettied {
     })
   }
   async getSupportInfo(_) {
-    let { default: prettier } = await this[MODULE]
     return prettier.getSupportInfo()
   }
   async getFileInfo({ path }) {
-    let { default: prettier } = await this[MODULE]
     let ignorePath = find_ignore_path(path)
     return prettier.getFileInfo(path, { ignorePath, resolveConfig: true })
   }
   async clearConfigCache(_) {
-    let { default: prettier } = await this[MODULE]
-    prettier.clearConfigCache()
+    await prettier.clearConfigCache()
     return null
   }
+  async formatHfmt({ path, contents, force }) {
+    const [mod, err] = await hfmt
+    if (err) throw err;
+    const { format, getFileInfo } = mod
+    const { ignored, tabSize } = getFileInfo(path)
+    if (ignored && !force) return { ignored: true };
+    return { formatted: format(path, contents, { tabSize }) }
+  }
   async format({ path, contents, parser, cursor }) {
-    let { default: prettier } = await this[MODULE]
     const config = await prettier.resolveConfig(path)
     // `filepath` is required for preserving <T> in .ts files instead of generating <T,>.
     // https://github.com/prettier/prettier/blob/724bb0c/src/language-js/print/type-parameters.js#L36-L48
@@ -189,7 +198,7 @@ class Prettied {
 async function main() {
   let server
 
-  let prettierd = new Prettied(con => {
+  let prettierd = new Prettied((con, id) => {
     con.end(JSON.stringify({ id, err: 'quit' }))
     server.close(() => console.log(JSON.stringify({ ok: 'closed' })))
   })
