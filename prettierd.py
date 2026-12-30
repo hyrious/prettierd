@@ -281,6 +281,20 @@ class PrettierFormat(sublime_plugin.TextCommand):
         si = None
         is_windows = sublime.platform() == "windows"
         cmd = "prettier.cmd" if is_windows else "prettier"
+        cwd = None
+        if os.path.isabs(path):
+            folder = os.path.dirname(path)
+            while True:
+                if cwd is None and os.path.isdir(folder):
+                    cwd = folder
+                local = os.path.join(folder, "node_modules", ".bin", cmd)
+                if os.path.isfile(local):
+                    cmd = local
+                    break
+                parent = os.path.dirname(folder)
+                if parent == folder:
+                    break
+                folder = parent
         revision = self.view.change_count()
         contents = self.view.substr(sublime.Region(0, self.view.size()))
         if is_windows:
@@ -294,6 +308,7 @@ class PrettierFormat(sublime_plugin.TextCommand):
             proc = subprocess.Popen(
                 args,
                 startupinfo=si,
+                cwd=cwd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

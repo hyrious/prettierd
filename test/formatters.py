@@ -137,6 +137,115 @@ def check(folder):
     assert view.run_command.call_args[0][1]["formatted"] == result["formatted"]
 
 
+def check_local_plugins(folder):
+    settings.clear()
+    settings.update({"format_on_save": "explicit", "save_on_format": True})
+    view = Mock()
+    project = {}
+    view.settings.return_value = Mock(get=project.get, set=project.__setitem__)
+    view.change_count.return_value = 1
+    view.sel.return_value = []
+    command = plugin.PrettierFormat()
+    command.view = view
+    listener = plugin.PrettierListener()
+
+    # 1. Local CJS and ESM-only Prettier plugins configured in .prettierrc
+    proj = folder / "plugin-project"
+    cjs_plugin = proj / "node_modules" / "prettier-plugin-dummy"
+    cjs_plugin.mkdir(parents=True)
+    (cjs_plugin / "package.json").write_text('{"name":"prettier-plugin-dummy","main":"index.js"}')
+    (cjs_plugin / "index.js").write_text(
+        'module.exports = {'
+        'languages: [{ name: "Dummy", parsers: ["dummy"], extensions: [".dummy"] }],'
+        'parsers: { dummy: { parse: t => ({ t }), astFormat: "dummy-ast", locStart: () => 0, locEnd: n => n.t.length } },'
+        'printers: { "dummy-ast": { print: p => "DUMMY:" + p.getValue().t.trim() + "\\n" } }'
+        '};'
+    )
+
+    esm_plugin = proj / "node_modules" / "prettier-plugin-esm"
+    esm_plugin.mkdir(parents=True)
+    (esm_plugin / "package.json").write_text(
+        '{"name":"prettier-plugin-esm","type":"module","exports":{".":{"import":"./index.mjs"}}}'
+    )
+    (esm_plugin / "index.mjs").write_text(
+        'export default {'
+        'languages: [{ name: "Esm", parsers: ["esm"], extensions: [".esm"] }],'
+        'parsers: { esm: { parse: t => ({ t }), astFormat: "esm-ast", locStart: () => 0, locEnd: n => n.t.length } },'
+        'printers: { "esm-ast": { print: p => "ESM:" + p.getValue().t.trim() + "\\n" } }'
+        '};'
+    )
+
+    (proj / ".prettierrc").write_text('{"plugins":["prettier-plugin-dummy","prettier-plugin-esm"]}')
+    src = proj / "src"
+    src.mkdir()
+
+    for ext, parser_name, prefix in [(".dummy", "dummy", "DUMMY:"), (".esm", "esm", "ESM:")]:
+        project.clear()
+        view.file_name.return_value = str(src / ("file" + ext))
+        view.substr.return_value = "hello"
+        view.size.return_value = 5
+        view.run_command.reset_mock()
+        listener.on_pre_save(view)
+        view.run_command.assert_called_with("prettier_format", {"save_on_format": True})
+        view.run_command.reset_mock()
+        command.run(None)
+        view.set_status.assert_called_with("prettier", f"Prettier ({parser_name})")
+        assert view.run_command.call_args[0][1]["formatted"] == prefix + "hello\n"
+
+    # 2. Local prettier package in node_modules/prettier + clearConfigCache + local CLI fallback
+    local_proj = folder / "local-prettier"
+    local_prettier = local_proj / "node_modules" / "prettier"
+    local_prettier.mkdir(parents=True)
+    (local_prettier / "package.json").write_text('{"name":"prettier","version":"3.0.0","main":"index.js"}')
+    (local_prettier / "index.js").write_text(
+        'let cleared = false;'
+        'module.exports = {'
+        'version: "3.0.0",'
+        'resolveConfig: async () => ({}),'
+        'resolveConfigFile: async () => null,'
+        'clearConfigCache: async () => { cleared = true; },'
+        'getFileInfo: async () => ({ ignored: false, inferredParser: "local-parser" }),'
+        'formatWithCursor: async (text) => ({ formatted: (cleared ? "CLEARED:" : "LOCAL:") + text, cursorOffset: -1 })'
+        '};'
+    )
+    local_src = local_proj / "src"
+    local_src.mkdir()
+    local_file = local_src / "app.js"
+    project.clear()
+    view.file_name.return_value = str(local_file)
+    view.substr.return_value = "abc"
+    view.size.return_value = 3
+    view.run_command.reset_mock()
+    command.run(None, force=True)
+    view.set_status.assert_called_with("prettier", "Prettier (local-parser)")
+    assert view.run_command.call_args[0][1]["formatted"] == "LOCAL:abc"
+
+    assert json.loads(plugin.call("clearConfigCache"))["ok"] is None
+    view.run_command.reset_mock()
+    command.run(None, force=True)
+    assert view.run_command.call_args[0][1]["formatted"] == "CLEARED:abc"
+
+    # Large-file CLI fallback should prefer local node_modules/.bin/prettier and project cwd
+    bin_dir = local_proj / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    is_windows = sys.platform == "win32"
+    cli_bin = bin_dir / ("prettier.cmd" if is_windows else "prettier")
+    cli_script = local_proj / "mock-cli.py"
+    cli_script.write_text(
+        "import os, sys\n"
+        "sys.stdout.write('CLI:' + os.path.basename(os.getcwd()) + ':' + sys.stdin.read())\n"
+    )
+    if is_windows:
+        cli_bin.write_text(f'@"{sys.executable}" "{cli_script}" %*\r\n')
+    else:
+        cli_bin.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{cli_script}" "$@"\n')
+        cli_bin.chmod(0o755)
+    settings["max_size"] = 1
+    view.run_command.reset_mock()
+    command.run(None, force=True)
+    assert view.run_command.call_args[0][1]["formatted"] == "CLI:src:abc"
+
+
 with socket.socket() as sock, socket.socket() as other:
     sock.bind(("127.0.0.1", 0))
     plugin.server = sock.getsockname()
@@ -150,6 +259,7 @@ with tempfile.TemporaryDirectory() as folder:
         assert json.loads(proc.stdout.readline())["ok"] == plugin.server[1]
         plugin.ready = True
         check(Path(folder))
+        check_local_plugins(Path(folder))
         plugin.quit_away()
         assert proc.wait(timeout=5) == 0
     finally:

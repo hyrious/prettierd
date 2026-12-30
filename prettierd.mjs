@@ -41,9 +41,9 @@
 // 2. Python is always creating a *detached* subprocess.
 // 3. Python cannot send SIGINT correctly, it can only terminate directly.
 //    To prevent zombie process, we have to send { method: "quit" }.
-import { existsSync } from 'fs'
+import { existsSync, readFileSync } from 'fs'
 import { spawnSync } from 'child_process'
-import { join, dirname } from 'path'
+import { join, dirname, isAbsolute, resolve } from 'path'
 import { pathToFileURL } from 'url'
 import { createServer } from 'net'
 import { createRequire } from 'module'
@@ -64,12 +64,18 @@ const defaultRoot = win
 
 let npmRoot
 
+function get_npm_root() {
+  if (npmRoot === undefined) {
+    const npm = win ? 'npm.cmd' : 'npm'
+    npmRoot = spawnSync(npm, ['root', '-g'], { shell: win, encoding: 'utf8' }).stdout?.trim() || ''
+  }
+  return npmRoot
+}
+
 async function import_global(name) {
   let root = defaultRoot
   if (!existsSync(join(root, name))) {
-    const npm = win ? 'npm.cmd' : 'npm'
-    npmRoot ??= spawnSync(npm, ['root', '-g'], { shell: win, encoding: 'utf8' }).stdout?.trim()
-    root = npmRoot
+    root = get_npm_root()
   }
   if (!root || !existsSync(join(root, name))) {
     throw new Error('Missing ' + name + '. Run npm i -g ' + name)
@@ -77,6 +83,109 @@ async function import_global(name) {
   // loader.cjs doesn't have to exist. We just need a place to resolve packages from.
   const require = createRequire(join(root, 'loader.cjs'))
   return import(pathToFileURL(require.resolve(name)))
+}
+
+function resolve_export(exp) {
+  if (typeof exp === 'string') return exp
+  if (Array.isArray(exp)) {
+    for (const item of exp) {
+      const found = resolve_export(item)
+      if (found) return found
+    }
+    return null
+  }
+  if (exp && typeof exp === 'object') {
+    for (const key of ['import', 'node', 'default']) {
+      if (key in exp) {
+        const found = resolve_export(exp[key])
+        if (found) return found
+      }
+    }
+  }
+  return null
+}
+
+// Fallback for ESM-only packages whose "exports" omit "require"/"default".
+function resolve_esm_package(specifier, fromFile) {
+  const parts = specifier.split('/')
+  const pkgName = specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]
+  const rest = specifier.startsWith('@') ? parts.slice(2).join('/') : parts.slice(1).join('/')
+  const subpath = rest ? './' + rest : '.'
+  let dir = dirname(fromFile)
+  let prev = null
+  while (prev !== dir) {
+    const pkgDir = join(dir, 'node_modules', pkgName)
+    const pkgJson = join(pkgDir, 'package.json')
+    if (existsSync(pkgJson)) {
+      try {
+        const pkg = JSON.parse(readFileSync(pkgJson, 'utf8'))
+        let target = null
+        if (pkg.exports) {
+          const hasSubpaths = typeof pkg.exports === 'object' && !Array.isArray(pkg.exports) &&
+            Object.keys(pkg.exports).some(k => k.startsWith('.'))
+          const entry = hasSubpaths ? pkg.exports[subpath] : (subpath === '.' ? pkg.exports : null)
+          target = resolve_export(entry)
+        } else if (subpath === '.') {
+          target = pkg.module || pkg.main || 'index.js'
+        }
+        if (target) {
+          const resolved = resolve(pkgDir, target)
+          if (existsSync(resolved)) return resolved
+        }
+      } catch {}
+      return null
+    }
+    prev = dir
+    dir = dirname(dir)
+  }
+  return null
+}
+
+function resolve_package(specifier, fromFile) {
+  try {
+    return createRequire(fromFile).resolve(specifier)
+  } catch (err) {
+    if (err?.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
+      return resolve_esm_package(specifier, fromFile)
+    }
+    return null
+  }
+}
+
+function find_node_modules_parent(filePath) {
+  let dir = dirname(filePath)
+  let prev = null
+  while (prev !== dir) {
+    if (existsSync(join(dir, 'node_modules'))) return dir
+    prev = dir
+    dir = dirname(dir)
+  }
+  return null
+}
+
+function resolve_plugins(plugins, filePath, configFile) {
+  const candidates = []
+  if (filePath && isAbsolute(filePath)) candidates.push(filePath)
+  if (configFile && isAbsolute(configFile) && dirname(configFile) !== dirname(filePath || '')) {
+    candidates.push(configFile)
+  }
+  if (existsSync(defaultRoot)) candidates.push(join(defaultRoot, 'loader.cjs'))
+
+  return plugins.map(plugin => {
+    if (typeof plugin !== 'string' || isAbsolute(plugin) || plugin.startsWith('file://')) {
+      return plugin
+    }
+    for (const fromFile of candidates) {
+      const resolved = resolve_package(plugin, fromFile)
+      if (resolved) return resolved
+    }
+    const globalRoot = get_npm_root()
+    if (globalRoot && globalRoot !== defaultRoot) {
+      const resolved = resolve_package(plugin, join(globalRoot, 'loader.cjs'))
+      if (resolved) return resolved
+    }
+    return plugin
+  })
 }
 
 function find_ignore_path(p) {
@@ -130,10 +239,43 @@ async function go(promise) {
 
 // hfmt is optional. Keep the error in case someone asks for it later.
 const hfmt = go(import_global('@hyrious/format'))
-const { default: prettier } = await import_global('prettier').catch(err => {
+const { default: globalPrettier } = await import_global('prettier').catch(err => {
   console.log(JSON.stringify({ err: String(err) }))
   exit(1)
 })
+
+const prettierCache = new Map()
+
+async function get_prettier(filePath) {
+  if (!filePath || !isAbsolute(filePath)) return globalPrettier
+  const resolved = resolve_package('prettier', filePath)
+  if (!resolved) return globalPrettier
+  let promise = prettierCache.get(resolved)
+  if (!promise) {
+    promise = import(pathToFileURL(resolved).href).then(mod => mod.default ?? mod)
+    prettierCache.set(resolved, promise)
+  }
+  try {
+    return await promise
+  } catch {
+    prettierCache.delete(resolved)
+    return globalPrettier
+  }
+}
+
+async function resolve_options(prettier, path, resolveConfigOpts) {
+  const config = await prettier.resolveConfig(path, resolveConfigOpts)
+  const options = { ...config }
+  if (config?.plugins?.length) {
+    const configFile = prettier.resolveConfigFile ? await prettier.resolveConfigFile(path) : null
+    options.plugins = resolve_plugins(config.plugins, path, configFile)
+  }
+  if (prettier.version?.startsWith('2.') && options.pluginSearchDirs === undefined && isAbsolute(path)) {
+    const nmParent = find_node_modules_parent(path)
+    if (nmParent) options.pluginSearchDirs = [nmParent]
+  }
+  return options
+}
 
 const PORT = Symbol('port')
 const HANDLE = Symbol('handle')
@@ -165,14 +307,23 @@ class Prettied {
     })
   }
   async getSupportInfo(_) {
-    return prettier.getSupportInfo()
+    return globalPrettier.getSupportInfo()
   }
   async getFileInfo({ path }) {
-    let ignorePath = find_ignore_path(path)
-    return prettier.getFileInfo(path, { ignorePath, resolveConfig: true })
+    const prettier = await get_prettier(path)
+    const ignorePath = find_ignore_path(path)
+    const { plugins, pluginSearchDirs } = await resolve_options(prettier, path, { editorconfig: false })
+    const opts = { ignorePath, resolveConfig: true }
+    if (plugins) opts.plugins = plugins
+    if (pluginSearchDirs) opts.pluginSearchDirs = pluginSearchDirs
+    return prettier.getFileInfo(path, opts)
   }
   async clearConfigCache(_) {
-    await prettier.clearConfigCache()
+    await globalPrettier.clearConfigCache()
+    for (const promise of prettierCache.values()) {
+      const prettier = await promise.catch(() => null)
+      if (prettier) await prettier.clearConfigCache()
+    }
     return null
   }
   async formatHfmt({ path, contents, force }) {
@@ -184,7 +335,8 @@ class Prettied {
     return { formatted: format(path, contents, { tabSize }) }
   }
   async format({ path, contents, parser, cursor }) {
-    const config = await prettier.resolveConfig(path)
+    const prettier = await get_prettier(path)
+    const config = await resolve_options(prettier, path)
     // `filepath` is required for preserving <T> in .ts files instead of generating <T,>.
     // https://github.com/prettier/prettier/blob/724bb0c/src/language-js/print/type-parameters.js#L36-L48
     const options = { ...config, filepath: path, parser, cursorOffset: cursor }
