@@ -1,68 +1,94 @@
 # Sublime Text Plugin Prettierd
 
-[Prettier](https://prettier.io) integration for Sublime Text, providing faster _`Format on Save`_.
+[Prettier](https://prettier.io) integration for Sublime Text 4 with fast, non-blocking _Format on Save_.
 
-## Why?
+## Features
 
-[JsPrettier](https://github.com/jonlabelle/SublimeJsPrettier) is very slow.
-It blocks your main thread.
+- Formats files in a background daemon without blocking Sublime Text.
+- Uses your project's local Prettier and plugins when available, with global fallback.
+- Optional [`@hyrious/format`](#using-hyriousformat) for JavaScript and TypeScript.
 
-This plugin solves this problem by spawning a prettier daemon.
+## Requirements
 
-## Install
+- [Sublime Text 4](https://www.sublimetext.com). Sublime Text 2/3 are not supported, but PRs are welcome.
+- `node` available in `PATH`.
+- `prettier` installed globally:
 
-You don't have to install JsPrettier to use this plugin.
+  ```bash
+  npm i -g prettier
+  ```
 
-This plugin **ONLY** supports Sublime Text 4 currently. Sorry for st2/st3 users.
-If you want it to work on st2/st3, welcome to submit a PR!
+  A project-local `prettier` will be preferred when formatting files, if present.
 
-Make sure you have installed `node` and `prettier` (with `npm i -g`) globally.
+You don't have to install [JsPrettier](https://github.com/jonlabelle/SublimeJsPrettier) to use this plugin.
+
+## Installation
 
 ### Install via Package Control
 
-<kbd>Ctrl/CMD + Shift + P</kbd>, `Package Control: Add Repository`, paste this link:
+1. Open the Command Palette (<kbd>Ctrl/CMD + Shift + P</kbd>) and run `Package Control: Add Repository`.
+2. Paste this link:
 
-    https://github.com/hyrious/prettierd
+   ```
+   https://github.com/hyrious/prettierd
+   ```
 
-Then run `Package Control: Install Package`, select `prettierd`.
-
-Then your editing file will be formatted on save.
+3. Run `Package Control: Install Package` and select `prettierd`.
 
 ### Install Manually
 
-1. Download and extract the [zip file](https://github.com/hyrious/prettierd/archive/main.zip) to your Sublime Text Packages directory.
+1. Download and extract the [zip file](https://github.com/hyrious/prettierd/archive/main.zip) into your Sublime Text Packages directory.
 
-   > You can open that folder via `Menu - Preferences - Browse Packages…`,\
-   > on Windows it is `%AppData%\Sublime Text\Packages`
+   > You can open that folder via **Menu - Preferences - Browse Packages…**.
+   > On Windows it is `%AppData%\Sublime Text\Packages`.
 
-2. Rename the extracted directory from prettierd-main to prettierd.
+2. Rename the extracted directory from `prettierd-main` to `prettierd`.
 
 ### Install using Git
 
-1. Goto Sublime Text Packages directory.
+1. Go to your Sublime Text Packages directory.
 2. Run `git clone https://github.com/hyrious/prettierd`.
 
-## Configure
+## Usage
 
-<kbd>Ctrl/CMD + Shift + P</kbd>, `Preferences: Prettier`.
+By default, files are formatted on save only in projects with a Prettier config file (e.g. `.prettierrc`). Run `Preferences: Prettier` from the Command Palette to change this or other settings.
 
-### Use @hyrious/format
+Other available commands:
 
-If you'd like to use [hfmt](https://github.com/hyrious/format) for JavaScript and TypeScript, install it globally first.
+| Command                 | Description                          |
+| ----------------------- | ------------------------------------ |
+| `Prettier: Format`      | Format the current file manually.    |
+| `Prettier: Restart`     | Restart the prettier daemon.         |
+| `Prettier: Clear Cache` | Clear cached Prettier configuration. |
+| `Preferences: Prettier` | Open plugin settings.                |
+
+Press <kbd>Ctrl/CMD + K</kbd> then <kbd>S</kbd> to save the current file without formatting.
+
+## Local Prettier and plugins
+
+If your project has a local `node_modules/prettier`, it is used automatically instead of the global installation. Plugins listed in your Prettier configuration are also resolved from the project first, then from the global npm root.
+
+So you can install project-specific plugins locally:
+
+```bash
+npm i -D prettier-plugin-tailwindcss
+```
+
+Installing plugins globally still works as a fallback. After installing or upgrading Prettier or a plugin, run `Prettier: Restart`.
+
+## Using @hyrious/format
+
+If you'd like to use [hfmt](https://github.com/hyrious/format) for JavaScript and TypeScript, install it globally first:
 
 ```bash
 npm i -g @hyrious/format
 ```
 
-Then set `"@hyrious/format": true` in `Preferences: Prettier` and run `Prettier: Restart`.
-You can use the same command after updating hfmt.
+Then set `"@hyrious/format": true` in `Preferences: Prettier` and run `Prettier: Restart`. Use the same command after updating hfmt.
 
-Now when you save a `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts` or `.cts` file,
-hfmt will format it.
-`Prettier: Format` will use hfmt too. Prettier still takes care of the other files.
+Now saving a `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, or `.cts` file formats it with hfmt. `Prettier: Format` uses hfmt for these files too, while Prettier still handles the others.
 
-Only want to use hfmt in one project? Leave it off in `Preferences: Prettier`
-and add this to your `.sublime-project` file.
+To use hfmt in one project only, leave it off in `Preferences: Prettier` and add this to your `.sublime-project` file:
 
 ```json
 {
@@ -72,19 +98,9 @@ and add this to your `.sublime-project` file.
 }
 ```
 
-You can also do the opposite and set it to `false` here to use Prettier in this project.
+You can also do the opposite and set it to `false` there to use Prettier in that project.
 
-hfmt picks up the indentation from `.editorconfig` and skips files in
-`.hfmtignore` and `.gitignore` on save. You can still run `Prettier: Format` on them.
-
-## Plugins
-
-Since this plugin loads prettier from npm global scope, it can only loads plugins installed globally too.
-So for example if you're using [`prettier-plugin-tailwindcss`](https://github.com/tailwindlabs/prettier-plugin-tailwindcss) in your project, you should install it globally to make it work:
-
-```bash
-npm i -g prettier-plugin-tailwindcss
-```
+hfmt picks up indentation from `.editorconfig` and skips files in `.hfmtignore` and `.gitignore` on save. `Prettier: Format` can still format them.
 
 ## Vendors
 
