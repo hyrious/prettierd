@@ -41,9 +41,9 @@
 // 2. Python is always creating a *detached* subprocess.
 // 3. Python cannot send SIGINT correctly, it can only terminate directly.
 //    To prevent zombie process, we have to send { method: "quit" }.
-import { existsSync } from 'fs'
+import { existsSync, readFileSync } from 'fs'
 import { spawnSync } from 'child_process'
-import { join, dirname } from 'path'
+import { join, dirname, isAbsolute, resolve } from 'path'
 import { pathToFileURL } from 'url'
 import { createServer } from 'net'
 import { createRequire } from 'module'
@@ -64,12 +64,18 @@ const defaultRoot = win
 
 let npmRoot
 
+function get_npm_root() {
+  if (npmRoot === undefined) {
+    const npm = win ? 'npm.cmd' : 'npm'
+    npmRoot = spawnSync(npm, ['root', '-g'], { shell: win, encoding: 'utf8' }).stdout?.trim() || ''
+  }
+  return npmRoot
+}
+
 async function import_global(name) {
   let root = defaultRoot
   if (!existsSync(join(root, name))) {
-    const npm = win ? 'npm.cmd' : 'npm'
-    npmRoot ??= spawnSync(npm, ['root', '-g'], { shell: win, encoding: 'utf8' }).stdout?.trim()
-    root = npmRoot
+    root = get_npm_root()
   }
   if (!root || !existsSync(join(root, name))) {
     throw new Error('Missing ' + name + '. Run npm i -g ' + name)
@@ -77,6 +83,103 @@ async function import_global(name) {
   // loader.cjs doesn't have to exist. We just need a place to resolve packages from.
   const require = createRequire(join(root, 'loader.cjs'))
   return import(pathToFileURL(require.resolve(name)))
+}
+
+function find_up(dir, fn) {
+  let prev = null
+  while (prev !== dir) {
+    const found = fn(dir)
+    if (found) return found;
+    prev = dir
+    dir = dirname(dir)
+  }
+  return null
+}
+
+const entryFiles = ['index.mjs', 'index.cjs', 'index.js']
+
+function find_local_prettier(filePath) {
+  return find_up(dirname(filePath), dir => {
+    for (const name of entryFiles) {
+      const entry = join(dir, 'node_modules', 'prettier', name)
+      if (existsSync(entry)) return entry;
+    }
+  })
+}
+
+function find_node_modules_parent(filePath) {
+  return find_up(dirname(filePath), dir => existsSync(join(dir, 'node_modules')) && dir)
+}
+
+function read_package_entry(pkgDir) {
+  let pkg
+  try {
+    pkg = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8'))
+  } catch {
+    return null
+  }
+  let entry = pkg.exports
+  if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+    entry = '.' in entry ? entry['.'] : entry
+  }
+  if (entry && typeof entry === 'object') {
+    entry = entry.import ?? entry.default ?? entry.node
+  }
+  if (typeof entry !== 'string') entry = pkg.module || pkg.main;
+  for (const file of [entry, ...entryFiles]) {
+    if (typeof file !== 'string') continue;
+    const resolved = resolve(pkgDir, file)
+    if (existsSync(resolved)) return resolved;
+  }
+  return null
+}
+
+function resolve_package(specifier, baseDir) {
+  try {
+    return createRequire(join(baseDir, 'noop.js')).resolve(specifier)
+  } catch (err) {
+    if (err?.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') return null;
+  }
+  const parts = specifier.split('/')
+  const name = specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]
+  if (name !== specifier) return null;
+  const pkgDir = find_up(baseDir, dir => {
+    const p = join(dir, 'node_modules', name)
+    return existsSync(join(p, 'package.json')) && p
+  })
+  return pkgDir ? read_package_entry(pkgDir) : null
+}
+
+function global_roots() {
+  const roots = []
+  if (existsSync(defaultRoot)) roots.push(defaultRoot);
+  if (npmRoot && npmRoot !== defaultRoot) roots.push(npmRoot);
+  return roots
+}
+
+const pluginCache = new Map()
+
+function resolve_plugin(plugin, filePath) {
+  if (typeof plugin !== 'string' || isAbsolute(plugin) || plugin.startsWith('file://')) {
+    return plugin
+  }
+  const baseDir = filePath && isAbsolute(filePath) ? dirname(filePath) : null
+  const cacheKey = (baseDir || '') + '\0' + plugin
+  if (pluginCache.has(cacheKey)) return pluginCache.get(cacheKey);
+  let resolved = baseDir ? resolve_package(plugin, baseDir) : null
+  if (!resolved) {
+    for (const root of global_roots()) {
+      resolved = resolve_package(plugin, dirname(root))
+      if (resolved) break;
+    }
+  }
+  const result = resolved || plugin
+  pluginCache.set(cacheKey, result)
+  return result
+}
+
+function resolve_plugins(plugins, filePath) {
+  return plugins.map(plugin => resolve_plugin(plugin, filePath))
 }
 
 function find_ignore_path(p) {
@@ -128,12 +231,60 @@ async function go(promise) {
   }
 }
 
-// hfmt is optional. Keep the error in case someone asks for it later.
-const hfmt = go(import_global('@hyrious/format'))
-const { default: prettier } = await import_global('prettier').catch(err => {
+// @hyrious/format is optional. Keep the error in case someone asks for it later.
+let hyrious_format
+
+async function get_hyrious_format() {
+  const [mod, err] = await (hyrious_format ??= go(import_global('@hyrious/format')))
+  if (err) throw err;
+  return mod
+}
+
+const { default: globalPrettier } = await import_global('prettier').catch(err => {
   console.log(JSON.stringify({ err: String(err) }))
   exit(1)
 })
+
+const prettierCache = new Map()
+const prettierPathCache = new Map()
+
+function find_cached_prettier(filePath) {
+  const dir = dirname(filePath)
+  if (prettierPathCache.has(dir)) return prettierPathCache.get(dir);
+  const resolved = find_local_prettier(filePath)
+  prettierPathCache.set(dir, resolved)
+  return resolved
+}
+
+async function get_prettier(filePath) {
+  if (!filePath || !isAbsolute(filePath)) return globalPrettier;
+  const resolved = find_cached_prettier(filePath)
+  if (!resolved) return globalPrettier;
+  let promise = prettierCache.get(resolved)
+  if (!promise) {
+    promise = import(pathToFileURL(resolved).href).then(mod => mod.default ?? mod)
+    prettierCache.set(resolved, promise)
+  }
+  try {
+    return await promise
+  } catch {
+    prettierCache.delete(resolved)
+    return globalPrettier
+  }
+}
+
+async function resolve_options(prettier, path, resolveConfigOpts) {
+  const config = await prettier.resolveConfig(path, resolveConfigOpts)
+  const options = { ...config }
+  if (config?.plugins?.length) {
+    options.plugins = resolve_plugins(config.plugins, path)
+  }
+  if (prettier.version?.startsWith('2.') && options.pluginSearchDirs === undefined && isAbsolute(path)) {
+    const nmParent = find_node_modules_parent(path)
+    if (nmParent) options.pluginSearchDirs = [nmParent];
+  }
+  return options
+}
 
 const PORT = Symbol('port')
 const HANDLE = Symbol('handle')
@@ -165,29 +316,39 @@ class Prettied {
     })
   }
   async getSupportInfo(_) {
-    return prettier.getSupportInfo()
+    return globalPrettier.getSupportInfo()
   }
   async getFileInfo({ path }) {
-    let ignorePath = find_ignore_path(path)
-    return prettier.getFileInfo(path, { ignorePath, resolveConfig: true })
+    const prettier = await get_prettier(path)
+    const ignorePath = find_ignore_path(path)
+    const { plugins, pluginSearchDirs } = await resolve_options(prettier, path, { editorconfig: false })
+    const opts = { ignorePath, resolveConfig: true }
+    if (plugins) opts.plugins = plugins;
+    if (pluginSearchDirs) opts.pluginSearchDirs = pluginSearchDirs;
+    return prettier.getFileInfo(path, opts)
   }
   async clearConfigCache(_) {
-    await prettier.clearConfigCache()
+    await globalPrettier.clearConfigCache()
+    for (const promise of prettierCache.values()) {
+      const prettier = await promise.catch(() => null)
+      if (prettier) await prettier.clearConfigCache();
+    }
     return null
   }
-  async formatHfmt({ path, contents, force }) {
-    const [mod, err] = await hfmt
-    if (err) throw err;
-    const { format, getFileInfo } = mod
+  async formatHyriousFormat({ path, contents, force }) {
+    const { format, getFileInfo } = await get_hyrious_format()
     const { ignored, tabSize } = getFileInfo(path)
     if (ignored && !force) return { ignored: true };
     return { formatted: format(path, contents, { tabSize }) }
   }
   async format({ path, contents, parser, cursor }) {
-    const config = await prettier.resolveConfig(path)
+    const prettier = await get_prettier(path)
+    const options = await resolve_options(prettier, path)
     // `filepath` is required for preserving <T> in .ts files instead of generating <T,>.
     // https://github.com/prettier/prettier/blob/724bb0c/src/language-js/print/type-parameters.js#L36-L48
-    const options = { ...config, filepath: path, parser, cursorOffset: cursor }
+    options.filepath = path
+    options.parser = parser
+    options.cursorOffset = cursor
     return prettier.formatWithCursor(contents, options)
   }
   ping(_) {

@@ -128,13 +128,13 @@ class Formatter(NamedTuple):
 
 
 PRETTIER = Formatter("Prettier", "format", "open console to see error message.")
-HFMT = Formatter("@hyrious/format", "formatHfmt")
+HYRIOUS_FORMAT = Formatter("@hyrious/format", "formatHyriousFormat")
 
 
 def formatter_for(view, filename):
     enabled = view.settings().get("@hyrious/format", load_settings().get("@hyrious/format", False))
     if enabled and filename.lower().endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")):
-        return HFMT
+        return HYRIOUS_FORMAT
     return PRETTIER
 
 
@@ -281,6 +281,19 @@ class PrettierFormat(sublime_plugin.TextCommand):
         si = None
         is_windows = sublime.platform() == "windows"
         cmd = "prettier.cmd" if is_windows else "prettier"
+        cwd = None
+        if os.path.isabs(path):
+            cwd = os.path.dirname(path)
+            folder = cwd
+            while True:
+                local = os.path.join(folder, "node_modules", ".bin", cmd)
+                if os.path.isfile(local):
+                    cmd = local
+                    break
+                parent = os.path.dirname(folder)
+                if parent == folder:
+                    break
+                folder = parent
         revision = self.view.change_count()
         contents = self.view.substr(sublime.Region(0, self.view.size()))
         if is_windows:
@@ -294,6 +307,7 @@ class PrettierFormat(sublime_plugin.TextCommand):
             proc = subprocess.Popen(
                 args,
                 startupinfo=si,
+                cwd=cwd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
