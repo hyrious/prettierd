@@ -107,7 +107,7 @@ function get_port() {
 }
 
 function get_ppid() {
-  return Number(process.env.PPID) || Number.parseInt(process.argv[3]) || 0
+  return Number.parseInt(process.argv[3]) || Number(process.env.PPID) || 0
 }
 
 function is_running(pid) {
