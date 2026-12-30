@@ -103,11 +103,11 @@ function create_server(port, handler) {
 }
 
 function get_port() {
-  return Number(process.env.PORT) || Number.parseInt(process.argv[2]) || 9870
+  return Number.parseInt(process.argv[2]) || Number(process.env.PORT) || 9870
 }
 
 function get_ppid() {
-  return Number(process.env.PPID) || Number.parseInt(process.argv[3]) || 0
+  return Number.parseInt(process.argv[3]) || Number(process.env.PPID) || 0
 }
 
 function is_running(pid) {

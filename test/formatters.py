@@ -101,12 +101,15 @@ def check(folder):
     assert view.run_command.call_args[0][1]["formatted"] == result["formatted"]
 
 
-with socket.socket() as sock:
+with socket.socket() as sock, socket.socket() as other:
     sock.bind(("127.0.0.1", 0))
     plugin.server = sock.getsockname()
+    # An inherited PORT must not override the port passed by the plugin.
+    other.bind(("127.0.0.1", 0))
+    env = dict(os.environ, PORT=str(other.getsockname()[1]))
 with tempfile.TemporaryDirectory() as folder:
     proc = subprocess.Popen(["node", plugin.script, str(plugin.server[1]), str(os.getpid())],
-                            stdout=subprocess.PIPE, text=True)
+                            stdout=subprocess.PIPE, text=True, env=env)
     try:
         assert json.loads(proc.stdout.readline())["ok"] == plugin.server[1]
         plugin.ready = True
