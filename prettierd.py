@@ -224,7 +224,7 @@ class PrettierFormat(sublime_plugin.TextCommand):
                     point += len(text)
                 elif i == -1:
                     self.view.erase(edit, sublime.Region(point, point + len(text)))
-        if cursor and cursor > 0:
+        if cursor is not None and cursor >= 0:
             sel = self.view.sel()
             sel.clear()
             sel.add(sublime.Region(cursor, cursor))
@@ -245,13 +245,14 @@ class PrettierFormat(sublime_plugin.TextCommand):
         if not force and parser in ("off", "ignored"): return
         params = {"path": path, "force": force}
         if formatter is PRETTIER:
-            if self._too_large(): return self._format_manually(path, save_on_format=save_on_format)
+            if parser != "svelte" and settings.get("cursor", False) and self.view.sel():
+                params["cursor"] = self.view.sel()[0].b
+            if self._too_large():
+                return self._format_manually(path, save_on_format=save_on_format, cursor=params.get("cursor"))
             if parser in ("off", "ignored"):
                 parser = get_parser_from_ext(os.path.splitext(path)[1])
                 if not parser: return
             params["parser"] = parser
-            if parser != "svelte" and settings.get("cursor", False) and self.view.sel():
-                params["cursor"] = self.view.sel()[0].b
         revision = self.view.change_count()
         params["contents"] = self.view.substr(sublime.Region(0, self.view.size()))
         try:
@@ -276,44 +277,53 @@ class PrettierFormat(sublime_plugin.TextCommand):
             print(response["err"])
             status_error(f'{formatter.name}: {formatter.error_hint or response["err"]}')
 
-    def _format_manually(self, path: str, save_on_format=False):
-        settings = load_settings()
+    def _format_manually(self, path: str, save_on_format=False, cursor=None):
         si = None
         is_windows = sublime.platform() == "windows"
         cmd = "prettier.cmd" if is_windows else "prettier"
-        cursor = self.view.sel()[0].a
+        revision = self.view.change_count()
+        contents = self.view.substr(sublime.Region(0, self.view.size()))
         if is_windows:
             si = subprocess.STARTUPINFO()
             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         try:
-            args = [cmd, path]
-            if settings.get("cursor", False):
+            args = [cmd, "--stdin-filepath", path]
+            if cursor is not None:
                 args.append('--cursor-offset')
                 args.append(str(cursor))
             proc = subprocess.Popen(
                 args,
                 startupinfo=si,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 encoding='utf-8',
             )
-            stdout, stderr = proc.communicate(timeout=5)
+            stdout, stderr = proc.communicate(input=contents, timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.communicate()
             status_error("Prettier: timeout.")
             return
         if proc.returncode != 0:
             print(stderr)
             status_error("Prettier: open console to see error message.")
             return
-        if stderr:
-            cursor = int(stderr)
-        if stdout == self.view.substr(sublime.Region(0, self.view.size())):
+        # Prettier writes warnings and the optional cursor offset to stderr.
+        messages = stderr.splitlines()
+        offset = None
+        if cursor is not None and messages and messages[-1].isdigit():
+            offset = int(messages.pop())
+        if messages:
+            print("\n".join(messages))
+        if stdout == contents:
             status_verbose('Prettier: unchanged.')
         else:
             self.view.run_command("prettier_format", {
                 "formatted": stdout,
+                "cursor": offset,
+                "revision": revision,
                 "save_on_format": save_on_format
             })
 

@@ -12,6 +12,7 @@ from unittest.mock import Mock
 
 settings = {"format_on_save": "explicit", "save_on_format": True}
 sys.modules["sublime"] = SimpleNamespace(
+    platform=lambda: "windows" if sys.platform == "win32" else sys.platform,
     View=object, Region=lambda a, b: (a, b), load_settings=lambda _: settings, decode_value=json.loads,
     set_timeout_async=lambda fn: fn(), status_message=print,
 )
@@ -41,7 +42,42 @@ def check(folder):
     listener.on_pre_save(view)
     view.run_command.assert_not_called()
     command.run(None, force=True)
-    assert view.run_command.call_args[0][1]["formatted"].endswith(";\n")
+    expected = view.run_command.call_args[0][1]["formatted"]
+    assert expected.endswith(";\n")
+
+    # The large-file fallback must format pending edits, not the saved file.
+    settings["max_size"] = 1
+    path = folder / "app.ts"
+    path.write_text("let saved=0;")
+    view.sel.return_value = []
+    view.run_command.reset_mock()
+    command.run(None, force=True)
+    pending = view.run_command.call_args[0][1]
+    assert pending["formatted"] == expected, pending
+    assert pending["revision"] == view.change_count.return_value
+    assert path.read_text() == "let saved=0;"
+
+    # An edit after the CLI started must invalidate its result.
+    view.change_count.return_value = 2
+    command.run(None, **pending)
+    view.insert.assert_not_called()
+    view.erase.assert_not_called()
+    view.change_count.return_value = 1
+
+    # Warnings can precede the cursor offset on stderr.
+    config = folder / ".prettierrc"
+    config.write_text('{"unknownOption": true}')
+    for enabled in (False, True):
+        settings["cursor"] = enabled
+        view.sel.return_value = [SimpleNamespace(a=0, b=7)]
+        view.run_command.reset_mock()
+        command.run(None, force=True)
+        result = view.run_command.call_args[0][1]
+        assert result["formatted"] == expected, result
+        assert result["cursor"] == (expected.index(",") if enabled else None), result
+    config.unlink()
+    path.unlink()
+    del settings["cursor"], settings["max_size"]
 
     project["@hyrious/format"] = True
     listener.on_pre_save(view)
