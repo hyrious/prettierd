@@ -85,107 +85,101 @@ async function import_global(name) {
   return import(pathToFileURL(require.resolve(name)))
 }
 
-function resolve_export(exp) {
-  if (typeof exp === 'string') return exp
-  if (Array.isArray(exp)) {
-    for (const item of exp) {
-      const found = resolve_export(item)
-      if (found) return found
-    }
-    return null
-  }
-  if (exp && typeof exp === 'object') {
-    for (const key of ['import', 'node', 'default']) {
-      if (key in exp) {
-        const found = resolve_export(exp[key])
-        if (found) return found
-      }
-    }
-  }
-  return null
-}
-
-// Fallback for ESM-only packages whose "exports" omit "require"/"default".
-function resolve_esm_package(specifier, fromFile) {
-  const parts = specifier.split('/')
-  const pkgName = specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]
-  const rest = specifier.startsWith('@') ? parts.slice(2).join('/') : parts.slice(1).join('/')
-  const subpath = rest ? './' + rest : '.'
-  let dir = dirname(fromFile)
+function find_up(dir, fn) {
   let prev = null
   while (prev !== dir) {
-    const pkgDir = join(dir, 'node_modules', pkgName)
-    const pkgJson = join(pkgDir, 'package.json')
-    if (existsSync(pkgJson)) {
-      try {
-        const pkg = JSON.parse(readFileSync(pkgJson, 'utf8'))
-        let target = null
-        if (pkg.exports) {
-          const hasSubpaths = typeof pkg.exports === 'object' && !Array.isArray(pkg.exports) &&
-            Object.keys(pkg.exports).some(k => k.startsWith('.'))
-          const entry = hasSubpaths ? pkg.exports[subpath] : (subpath === '.' ? pkg.exports : null)
-          target = resolve_export(entry)
-        } else if (subpath === '.') {
-          target = pkg.module || pkg.main || 'index.js'
-        }
-        if (target) {
-          const resolved = resolve(pkgDir, target)
-          if (existsSync(resolved)) return resolved
-        }
-      } catch {}
-      return null
-    }
+    const found = fn(dir)
+    if (found) return found;
     prev = dir
     dir = dirname(dir)
   }
   return null
 }
 
-function resolve_package(specifier, fromFile) {
-  try {
-    return createRequire(fromFile).resolve(specifier)
-  } catch (err) {
-    if (err?.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
-      return resolve_esm_package(specifier, fromFile)
+const entryFiles = ['index.mjs', 'index.cjs', 'index.js']
+
+function find_local_prettier(filePath) {
+  return find_up(dirname(filePath), dir => {
+    for (const name of entryFiles) {
+      const entry = join(dir, 'node_modules', 'prettier', name)
+      if (existsSync(entry)) return entry;
     }
-    return null
-  }
+  })
 }
 
 function find_node_modules_parent(filePath) {
-  let dir = dirname(filePath)
-  let prev = null
-  while (prev !== dir) {
-    if (existsSync(join(dir, 'node_modules'))) return dir
-    prev = dir
-    dir = dirname(dir)
+  return find_up(dirname(filePath), dir => existsSync(join(dir, 'node_modules')) && dir)
+}
+
+function read_package_entry(pkgDir) {
+  let pkg
+  try {
+    pkg = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8'))
+  } catch {
+    return null
+  }
+  let entry = pkg.exports
+  if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+    entry = '.' in entry ? entry['.'] : entry
+  }
+  if (entry && typeof entry === 'object') {
+    entry = entry.import ?? entry.default ?? entry.node
+  }
+  if (typeof entry !== 'string') entry = pkg.module || pkg.main;
+  for (const file of [entry, ...entryFiles]) {
+    if (typeof file !== 'string') continue;
+    const resolved = resolve(pkgDir, file)
+    if (existsSync(resolved)) return resolved;
   }
   return null
 }
 
-function resolve_plugins(plugins, filePath, configFile) {
-  const candidates = []
-  if (filePath && isAbsolute(filePath)) candidates.push(filePath)
-  if (configFile && isAbsolute(configFile) && dirname(configFile) !== dirname(filePath || '')) {
-    candidates.push(configFile)
+function resolve_package(specifier, baseDir) {
+  try {
+    return createRequire(join(baseDir, 'noop.js')).resolve(specifier)
+  } catch (err) {
+    if (err?.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') return null;
   }
-  if (existsSync(defaultRoot)) candidates.push(join(defaultRoot, 'loader.cjs'))
-
-  return plugins.map(plugin => {
-    if (typeof plugin !== 'string' || isAbsolute(plugin) || plugin.startsWith('file://')) {
-      return plugin
-    }
-    for (const fromFile of candidates) {
-      const resolved = resolve_package(plugin, fromFile)
-      if (resolved) return resolved
-    }
-    const globalRoot = get_npm_root()
-    if (globalRoot && globalRoot !== defaultRoot) {
-      const resolved = resolve_package(plugin, join(globalRoot, 'loader.cjs'))
-      if (resolved) return resolved
-    }
-    return plugin
+  const parts = specifier.split('/')
+  const name = specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]
+  if (name !== specifier) return null;
+  const pkgDir = find_up(baseDir, dir => {
+    const p = join(dir, 'node_modules', name)
+    return existsSync(join(p, 'package.json')) && p
   })
+  return pkgDir ? read_package_entry(pkgDir) : null
+}
+
+function global_roots() {
+  const roots = []
+  if (existsSync(defaultRoot)) roots.push(defaultRoot);
+  if (npmRoot && npmRoot !== defaultRoot) roots.push(npmRoot);
+  return roots
+}
+
+const pluginCache = new Map()
+
+function resolve_plugin(plugin, filePath) {
+  if (typeof plugin !== 'string' || isAbsolute(plugin) || plugin.startsWith('file://')) {
+    return plugin
+  }
+  const baseDir = filePath && isAbsolute(filePath) ? dirname(filePath) : null
+  const cacheKey = (baseDir || '') + '\0' + plugin
+  if (pluginCache.has(cacheKey)) return pluginCache.get(cacheKey);
+  let resolved = baseDir ? resolve_package(plugin, baseDir) : null
+  if (!resolved) {
+    for (const root of global_roots()) {
+      resolved = resolve_package(plugin, dirname(root))
+      if (resolved) break;
+    }
+  }
+  const result = resolved || plugin
+  pluginCache.set(cacheKey, result)
+  return result
+}
+
+function resolve_plugins(plugins, filePath) {
+  return plugins.map(plugin => resolve_plugin(plugin, filePath))
 }
 
 function find_ignore_path(p) {
@@ -237,19 +231,35 @@ async function go(promise) {
   }
 }
 
-// hfmt is optional. Keep the error in case someone asks for it later.
-const hfmt = go(import_global('@hyrious/format'))
+// @hyrious/format is optional. Keep the error in case someone asks for it later.
+let hyrious_format
+
+async function get_hyrious_format() {
+  const [mod, err] = await (hyrious_format ??= go(import_global('@hyrious/format')))
+  if (err) throw err;
+  return mod
+}
+
 const { default: globalPrettier } = await import_global('prettier').catch(err => {
   console.log(JSON.stringify({ err: String(err) }))
   exit(1)
 })
 
 const prettierCache = new Map()
+const prettierPathCache = new Map()
+
+function find_cached_prettier(filePath) {
+  const dir = dirname(filePath)
+  if (prettierPathCache.has(dir)) return prettierPathCache.get(dir);
+  const resolved = find_local_prettier(filePath)
+  prettierPathCache.set(dir, resolved)
+  return resolved
+}
 
 async function get_prettier(filePath) {
-  if (!filePath || !isAbsolute(filePath)) return globalPrettier
-  const resolved = resolve_package('prettier', filePath)
-  if (!resolved) return globalPrettier
+  if (!filePath || !isAbsolute(filePath)) return globalPrettier;
+  const resolved = find_cached_prettier(filePath)
+  if (!resolved) return globalPrettier;
   let promise = prettierCache.get(resolved)
   if (!promise) {
     promise = import(pathToFileURL(resolved).href).then(mod => mod.default ?? mod)
@@ -267,12 +277,11 @@ async function resolve_options(prettier, path, resolveConfigOpts) {
   const config = await prettier.resolveConfig(path, resolveConfigOpts)
   const options = { ...config }
   if (config?.plugins?.length) {
-    const configFile = prettier.resolveConfigFile ? await prettier.resolveConfigFile(path) : null
-    options.plugins = resolve_plugins(config.plugins, path, configFile)
+    options.plugins = resolve_plugins(config.plugins, path)
   }
   if (prettier.version?.startsWith('2.') && options.pluginSearchDirs === undefined && isAbsolute(path)) {
     const nmParent = find_node_modules_parent(path)
-    if (nmParent) options.pluginSearchDirs = [nmParent]
+    if (nmParent) options.pluginSearchDirs = [nmParent];
   }
   return options
 }
@@ -314,32 +323,32 @@ class Prettied {
     const ignorePath = find_ignore_path(path)
     const { plugins, pluginSearchDirs } = await resolve_options(prettier, path, { editorconfig: false })
     const opts = { ignorePath, resolveConfig: true }
-    if (plugins) opts.plugins = plugins
-    if (pluginSearchDirs) opts.pluginSearchDirs = pluginSearchDirs
+    if (plugins) opts.plugins = plugins;
+    if (pluginSearchDirs) opts.pluginSearchDirs = pluginSearchDirs;
     return prettier.getFileInfo(path, opts)
   }
   async clearConfigCache(_) {
     await globalPrettier.clearConfigCache()
     for (const promise of prettierCache.values()) {
       const prettier = await promise.catch(() => null)
-      if (prettier) await prettier.clearConfigCache()
+      if (prettier) await prettier.clearConfigCache();
     }
     return null
   }
-  async formatHfmt({ path, contents, force }) {
-    const [mod, err] = await hfmt
-    if (err) throw err;
-    const { format, getFileInfo } = mod
+  async formatHyriousFormat({ path, contents, force }) {
+    const { format, getFileInfo } = await get_hyrious_format()
     const { ignored, tabSize } = getFileInfo(path)
     if (ignored && !force) return { ignored: true };
     return { formatted: format(path, contents, { tabSize }) }
   }
   async format({ path, contents, parser, cursor }) {
     const prettier = await get_prettier(path)
-    const config = await resolve_options(prettier, path)
+    const options = await resolve_options(prettier, path)
     // `filepath` is required for preserving <T> in .ts files instead of generating <T,>.
     // https://github.com/prettier/prettier/blob/724bb0c/src/language-js/print/type-parameters.js#L36-L48
-    const options = { ...config, filepath: path, parser, cursorOffset: cursor }
+    options.filepath = path
+    options.parser = parser
+    options.cursorOffset = cursor
     return prettier.formatWithCursor(contents, options)
   }
   ping(_) {

@@ -104,7 +104,7 @@ def check(folder):
     settings["@hyrious/format"] = True
     assert plugin.formatter_for(view, "app.ts") is plugin.PRETTIER
     del project["@hyrious/format"]
-    assert plugin.formatter_for(view, "app.ts") is plugin.HFMT
+    assert plugin.formatter_for(view, "app.ts") is plugin.HYRIOUS_FORMAT
     view.file_name.return_value = str(folder / "app.json")
     view.substr.return_value = '{"x":1}'
     command.run(None, force=True)
@@ -245,6 +245,34 @@ def check_local_plugins(folder):
     command.run(None, force=True)
     assert view.run_command.call_args[0][1]["formatted"] == "CLI:src:abc"
 
+    # Prettier 3 local package: prefer ESM index.mjs over index.cjs.
+    settings.pop("max_size", None)
+    v3_proj = folder / "local-prettier-v3"
+    v3_prettier = v3_proj / "node_modules" / "prettier"
+    v3_prettier.mkdir(parents=True)
+    (v3_prettier / "package.json").write_text('{"name":"prettier","version":"3.1.0"}')
+    (v3_prettier / "index.mjs").write_text(
+        'export default {'
+        'version: "3.1.0",'
+        'resolveConfig: async () => ({}),'
+        'clearConfigCache: async () => {},'
+        'getFileInfo: async () => ({ ignored: false, inferredParser: "esm-parser" }),'
+        'formatWithCursor: async (text) => ({ formatted: "ESM:" + text, cursorOffset: -1 })'
+        '};'
+    )
+    (v3_prettier / "index.cjs").write_text('module.exports = { version: "3.1.0" }')
+    v3_src = v3_proj / "src"
+    v3_src.mkdir()
+    v3_file = v3_src / "app.js"
+    project.clear()
+    view.file_name.return_value = str(v3_file)
+    view.substr.return_value = "abc"
+    view.size.return_value = 3
+    view.run_command.reset_mock()
+    command.run(None, force=True)
+    view.set_status.assert_called_with("prettier", "Prettier (esm-parser)")
+    assert view.run_command.call_args[0][1]["formatted"] == "ESM:abc"
+
 
 with socket.socket() as sock, socket.socket() as other:
     sock.bind(("127.0.0.1", 0))
@@ -254,7 +282,7 @@ with socket.socket() as sock, socket.socket() as other:
     env = dict(os.environ, PORT=str(other.getsockname()[1]))
 with tempfile.TemporaryDirectory() as folder:
     proc = subprocess.Popen(["node", plugin.script, str(plugin.server[1]), str(os.getpid())],
-                            stdout=subprocess.PIPE, text=True, env=env)
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, env=env)
     try:
         assert json.loads(proc.stdout.readline())["ok"] == plugin.server[1]
         plugin.ready = True
